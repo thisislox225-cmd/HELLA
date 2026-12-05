@@ -39,6 +39,17 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Unzip uploaded project (if the project was uploaded as a .zip)
+        run: |
+          set -euo pipefail
+          if [ -z "$(find . -name project.godot -not -path './.git/*' | head -n1)" ]; then
+            for z in ./*.zip; do
+              [ -e "$z" ] || continue
+              echo "Unzipping $z"
+              unzip -q -o "$z"
+            done
+          fi
+
       - name: Locate project.godot
         run: |
           set -euo pipefail
