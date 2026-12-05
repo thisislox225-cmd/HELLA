@@ -1,0 +1,185 @@
+name: Quest Build
+
+# Builds an Android APK for Meta Quest (OpenXR, arm64) from this Godot 4 project.
+# Run manually from the Actions tab, or push to main / push a v* tag.
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: "Build type"
+        type: choice
+        options: [debug, release]
+        default: debug
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: write   # needed only to attach the APK to a GitHub release on v* tags
+
+concurrency:
+  group: quest-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GODOT_VERSION: "4.3"            # engine version, without "-stable"
+  GODOT_RELEASE: "stable"
+  OPENXR_VENDORS_TAG: "3.1.2-stable"   # GodotVR/godot_openxr_vendors release (Godot 4.3+)
+  PROJECT_PATH: "."               # folder containing project.godot
+  PRESET_NAME: "Android Quest"    # must match name= in export_presets.cfg
+  APK_NAME: "HELLA-Quest"
+  ANDROID_PLATFORM: "34"
+  ANDROID_BUILD_TOOLS: "34.0.0"
+  ANDROID_NDK: "23.2.8568313"
+  ANDROID_CMAKE: "3.10.2.4988404"
+
+jobs:
+  build-quest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: >-
+            platform-tools
+            platforms;android-${{ env.ANDROID_PLATFORM }}
+            build-tools;${{ env.ANDROID_BUILD_TOOLS }}
+            ndk;${{ env.ANDROID_NDK }}
+            cmake;${{ env.ANDROID_CMAKE }}
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ env.GODOT_VERSION }}-${{ hashFiles('**/export_presets.cfg') }}
+          restore-keys: gradle-${{ runner.os }}-${{ env.GODOT_VERSION }}-
+
+      - name: Install Godot and export templates
+        run: |
+          set -euo pipefail
+          BASE="https://github.com/godotengine/godot-builds/releases/download/${GODOT_VERSION}-${GODOT_RELEASE}"
+          curl -fsSL -o godot.zip "$BASE/Godot_v${GODOT_VERSION}-${GODOT_RELEASE}_linux.x86_64.zip"
+          curl -fsSL -o templates.tpz "$BASE/Godot_v${GODOT_VERSION}-${GODOT_RELEASE}_export_templates.tpz"
+          unzip -q godot.zip
+          sudo mv "Godot_v${GODOT_VERSION}-${GODOT_RELEASE}_linux.x86_64" /usr/local/bin/godot
+          sudo chmod +x /usr/local/bin/godot
+          TEMPLATE_DIR="$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.${GODOT_RELEASE}"
+          mkdir -p "$TEMPLATE_DIR"
+          unzip -q templates.tpz -d templates_tmp
+          mv templates_tmp/templates/* "$TEMPLATE_DIR/"
+          godot --version
+
+      - name: Install Godot OpenXR Vendors plugin (Meta Quest)
+        working-directory: ${{ env.PROJECT_PATH }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ -f addons/godotopenxrvendors/plugin.cfg ]; then
+            echo "Plugin already present in the repository, skipping download."
+            exit 0
+          fi
+          mkdir -p "$RUNNER_TEMP/vendors"
+          gh release download "$OPENXR_VENDORS_TAG" --repo GodotVR/godot_openxr_vendors \
+            --pattern '*.zip' --dir "$RUNNER_TEMP/vendors"
+          for z in "$RUNNER_TEMP"/vendors/*.zip; do unzip -q -o "$z" -d "$RUNNER_TEMP/vendors/x"; done
+          SRC=$(find "$RUNNER_TEMP/vendors/x" -type d -name godotopenxrvendors | head -n1)
+          test -n "$SRC" || { echo "godotopenxrvendors folder not found in release assets"; exit 1; }
+          mkdir -p addons
+          cp -r "$SRC" addons/godotopenxrvendors
+
+      - name: Configure Godot for Android
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.config/godot"
+          cat > "$HOME/.config/godot/editor_settings-${GODOT_VERSION}.tres" <<SETTINGS
+          [gd_resource type="EditorSettings" format=3]
+
+          [resource]
+          export/android/android_sdk_path = "${ANDROID_HOME}"
+          export/android/java_sdk_path = "${JAVA_HOME}"
+          SETTINGS
+          # Throwaway debug keystore (Quest accepts debug-signed APKs for sideloading).
+          keytool -genkeypair -v -keystore "$RUNNER_TEMP/debug.keystore" \
+            -storepass android -alias androiddebugkey -keypass android \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+          echo "GODOT_ANDROID_KEYSTORE_DEBUG_PATH=$RUNNER_TEMP/debug.keystore" >> "$GITHUB_ENV"
+          echo "GODOT_ANDROID_KEYSTORE_DEBUG_USER=androiddebugkey" >> "$GITHUB_ENV"
+          echo "GODOT_ANDROID_KEYSTORE_DEBUG_PASSWORD=android" >> "$GITHUB_ENV"
+
+      - name: Restore release keystore (optional)
+        if: github.event_name == 'workflow_dispatch' && inputs.build_type == 'release'
+        env:
+          KEYSTORE_B64: ${{ secrets.QUEST_KEYSTORE_BASE64 }}
+          KEYSTORE_USER: ${{ secrets.QUEST_KEYSTORE_ALIAS }}
+          KEYSTORE_PASS: ${{ secrets.QUEST_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "::error::Release build needs secrets QUEST_KEYSTORE_BASE64, QUEST_KEYSTORE_ALIAS and QUEST_KEYSTORE_PASSWORD."
+            exit 1
+          fi
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+          echo "GODOT_ANDROID_KEYSTORE_RELEASE_PATH=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+          echo "GODOT_ANDROID_KEYSTORE_RELEASE_USER=$KEYSTORE_USER" >> "$GITHUB_ENV"
+          echo "GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD=$KEYSTORE_PASS" >> "$GITHUB_ENV"
+
+      - name: Install Android Gradle build template
+        working-directory: ${{ env.PROJECT_PATH }}
+        run: |
+          set -euo pipefail
+          SRC="$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.${GODOT_RELEASE}/android_source.zip"
+          mkdir -p android/build
+          unzip -q -o "$SRC" -d android/build
+          echo -n "${GODOT_VERSION}.${GODOT_RELEASE}" > android/.build_version
+
+      - name: Import project
+        working-directory: ${{ env.PROJECT_PATH }}
+        run: |
+          # First import builds the .godot cache and global class list.
+          # Godot can exit non-zero here even on success, so the export step is the real check.
+          godot --headless --path . --import || true
+          godot --headless --path . --import || true
+
+      - name: Export APK
+        working-directory: ${{ env.PROJECT_PATH }}
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          if [ "${{ github.event_name == 'workflow_dispatch' && inputs.build_type == 'release' }}" = "true" ]; then
+            MODE=release
+            godot --headless --path . --export-release "$PRESET_NAME" "build/${APK_NAME}-release.apk"
+          else
+            MODE=debug
+            godot --headless --path . --export-debug "$PRESET_NAME" "build/${APK_NAME}-debug.apk"
+          fi
+          ls -lh build
+          test -s "build/${APK_NAME}-${MODE}.apk"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APK_NAME }}-apk
+          path: ${{ env.PROJECT_PATH }}/build/*.apk
+          if-no-files-found: error
+
+      - name: Attach APK to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.PROJECT_PATH }}/build/*.apk
