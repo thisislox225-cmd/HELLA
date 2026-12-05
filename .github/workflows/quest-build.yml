@@ -24,16 +24,12 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  GODOT_VERSION: "4.3"            # engine version, without "-stable"
+  GODOT_VERSION: "4.7.2"          # engine version, without "-stable"
   GODOT_RELEASE: "stable"
-  OPENXR_VENDORS_TAG: "3.1.2-stable"   # GodotVR/godot_openxr_vendors release (Godot 4.3+)
+  OPENXR_VENDORS_TAG: "5.2.0-stable"   # GodotVR/godot_openxr_vendors release (Godot 4.6+)
   PROJECT_PATH: "."               # folder containing project.godot
   PRESET_NAME: "Android Quest"    # must match name= in export_presets.cfg
   APK_NAME: "HELLA-Quest"
-  ANDROID_PLATFORM: "34"
-  ANDROID_BUILD_TOOLS: "34.0.0"
-  ANDROID_NDK: "23.2.8568313"
-  ANDROID_CMAKE: "3.10.2.4988404"
 
 jobs:
   build-quest:
@@ -52,12 +48,7 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
         with:
-          packages: >-
-            platform-tools
-            platforms;android-${{ env.ANDROID_PLATFORM }}
-            build-tools;${{ env.ANDROID_BUILD_TOOLS }}
-            ndk;${{ env.ANDROID_NDK }}
-            cmake;${{ env.ANDROID_CMAKE }}
+          packages: platform-tools
 
       - name: Cache Gradle
         uses: actions/cache@v4
@@ -106,10 +97,14 @@ jobs:
         working-directory: ${{ env.PROJECT_PATH }}
         run: |
           set -euo pipefail
+          # A fresh checkout has no .godot cache folder; Godot segfaults when it
+          # tries to save project metadata into a missing .godot/editor directory.
+          mkdir -p .godot/editor .godot/imported
           # Let Godot generate its own editor settings, then append our paths.
           # (A hand-written settings file crashes Godot 4.3 on load.)
           godot --headless --editor --path . --quit || true
-          SETTINGS_FILE="$HOME/.config/godot/editor_settings-${GODOT_VERSION}.tres"
+          GODOT_MINOR=$(echo "$GODOT_VERSION" | cut -d. -f1,2)
+          SETTINGS_FILE="$HOME/.config/godot/editor_settings-${GODOT_MINOR}.tres"
           test -f "$SETTINGS_FILE" || { echo "::error::Godot did not create $SETTINGS_FILE"; exit 1; }
           {
             echo "export/android/android_sdk_path = \"${ANDROID_HOME}\""
@@ -151,13 +146,33 @@ jobs:
           unzip -q -o "$SRC" -d android/build
           echo -n "${GODOT_VERSION}.${GODOT_RELEASE}" > android/.build_version
 
+      - name: Install Android SDK components required by this Godot version
+        working-directory: ${{ env.PROJECT_PATH }}
+        run: |
+          set -euo pipefail
+          CFG=android/build/config.gradle
+          grab() { grep -E "^[[:space:]]*$1[[:space:]]*:" "$CFG" | head -n1 | sed -E "s/^[^:]*:[[:space:]]*['\"]?([^'\",[:space:]]+).*/\1/" || true; }
+          COMPILE_SDK=$(grab compileSdk)
+          BUILD_TOOLS=$(grab buildTools)
+          NDK=$(grab ndkVersion)
+          echo "compileSdk=$COMPILE_SDK buildTools=$BUILD_TOOLS ndk=$NDK"
+          yes | sdkmanager --licenses > /dev/null || true
+          PKGS=()
+          [ -n "$COMPILE_SDK" ] && PKGS+=("platforms;android-$COMPILE_SDK")
+          [ -n "$BUILD_TOOLS" ] && PKGS+=("build-tools;$BUILD_TOOLS")
+          [ -n "$NDK" ] && PKGS+=("ndk;$NDK")
+          PKGS+=("cmake;3.10.2.4988404")
+          sdkmanager "${PKGS[@]}"
+
       - name: Import project
         working-directory: ${{ env.PROJECT_PATH }}
         run: |
           # First import builds the .godot cache and global class list.
           # Godot can exit non-zero here even on success, so the export step is the real check.
+          mkdir -p .godot/editor .godot/imported
           godot --headless --path . --import || true
           godot --headless --path . --import || true
+          test -f .godot/global_script_class_cache.cfg || echo "::warning::Import did not create the script class cache"
 
       - name: Export APK
         working-directory: ${{ env.PROJECT_PATH }}
